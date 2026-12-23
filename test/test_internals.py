@@ -311,6 +311,9 @@ def _setup_fake_juliaup(
             return "/fake/.juliaup/bin/julia"
         return None
 
+    # Isolate global STATE mutated by earlier tests (e.g. test_all.test_offline).
+    monkeypatch.setitem(find_julia_mod.STATE, "offline", False)
+    monkeypatch.setitem(find_julia_mod.STATE, "override_executable", None)
     monkeypatch.setenv("JULIAUP_DEPOT_PATH", str(tmp_path))
     monkeypatch.setattr(find_julia_mod, "get_short_arch", lambda: "x64")
     monkeypatch.setattr(find_julia_mod.shutil, "which", fake_which)
