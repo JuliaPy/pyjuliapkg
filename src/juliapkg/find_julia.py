@@ -153,22 +153,27 @@ def ju_find_julia(compat=None, install=False):
     if install:
         ver, channels = ju_best_julia_version(compat)
         log(f"Installing Julia {ver} using JuliaUp")
+        # Try the exact version channel first; tracking channels such as "1" or
+        # "release" exit 0 without installing `ver` if already installed.
+        channels = sorted(
+            channels, key=lambda c: (c != ver, not c.startswith(ver + "~"))
+        )
+        exact_compat = Compat.parse("=" + ver)
         msgs = []
         for channel in channels:
             proc = run(["juliaup", "add", channel], stderr=PIPE)
             if proc.returncode == 0:
-                msgs = []
-                break
+                ans = ju_find_julia_noinstall(exact_compat)
+                if ans:
+                    return ans
+                msg = f"channel {channel!r} did not install Julia {ver}"
             else:
                 msg = proc.stderr.decode("utf-8").strip()
-                if msg not in msgs:
-                    msgs.append(msg)
+            if msg and msg not in msgs:
+                msgs.append(msg)
         if msgs:
             log(f"WARNING: Failed to install Julia {ver} using JuliaUp: {msgs}")
-        ans = ju_find_julia_noinstall(Compat.parse("=" + ver))
-        if ans:
-            return ans
-        Exception(f"JuliaUp just installed Julia {ver} but cannot find it")
+        raise Exception(f"JuliaUp just installed Julia {ver} but cannot find it")
 
 
 def ju_find_julia_noinstall(compat=None):
