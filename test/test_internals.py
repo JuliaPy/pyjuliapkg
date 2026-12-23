@@ -1,9 +1,12 @@
 import json
 import os
+import subprocess
 
 import pytest
 
 import juliapkg
+from juliapkg import find_julia as find_julia_mod
+from juliapkg.compat import Compat, Version
 from juliapkg.deps import PkgSpec
 
 
@@ -252,3 +255,110 @@ def test_find_requirements_preferences_conflict(monkeypatch, tmp_path):
     )
     with pytest.raises(Exception, match="'preferences' entries for key 'mode'"):
         juliapkg.deps.find_requirements()
+
+
+def _setup_fake_juliaup(
+    monkeypatch,
+    tmp_path,
+    list_channels,
+    install_on_channels,
+):
+    judir = tmp_path / "juliaup"
+    judir.mkdir()
+    meta_path = judir / "juliaup.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "InstalledVersions": {
+                    "1.12.7+0.x64.linux.gnu": {"Path": "julia-1.12.7"}
+                },
+                "InstalledChannels": {"1": {"Version": "1.12.7+0.x64.linux.gnu"}},
+            }
+        )
+    )
+    add_calls = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd == ["juliaup", "list"]:
+            lines = [" Channel  Version", "-----------------------------"]
+            for ch in list_channels:
+                lines.append(f" {ch}  1.13.2+0.x64.linux.gnu")
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="\n".join(lines).encode(), stderr=b""
+            )
+        if cmd[:2] == ["juliaup", "add"]:
+            ch = cmd[2]
+            add_calls.append(ch)
+            if ch in install_on_channels:
+                meta = json.loads(meta_path.read_text())
+                meta["InstalledVersions"]["1.13.2+0.x64.linux.gnu"] = {
+                    "Path": "julia-1.13.2"
+                }
+                meta["InstalledChannels"][ch] = {"Version": "1.13.2+0.x64.linux.gnu"}
+                meta_path.write_text(json.dumps(meta))
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        if len(cmd) == 2 and cmd[1] == "--version":
+            v = "1.13.2" if "julia-1.13.2" in cmd[0] else "1.12.7"
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=f"julia version {v}\n", stderr=""
+            )
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    def fake_which(name):
+        if name == "juliaup":
+            return "/fake/.juliaup/bin/juliaup"
+        if name == "julia":
+            return "/fake/.juliaup/bin/julia"
+        return None
+
+    # Isolate global STATE mutated by earlier tests (e.g. test_all.test_offline).
+    monkeypatch.setitem(find_julia_mod.STATE, "offline", False)
+    monkeypatch.setitem(find_julia_mod.STATE, "override_executable", None)
+    monkeypatch.setenv("JULIAUP_DEPOT_PATH", str(tmp_path))
+    monkeypatch.setattr(find_julia_mod, "get_short_arch", lambda: "x64")
+    monkeypatch.setattr(find_julia_mod.shutil, "which", fake_which)
+    monkeypatch.setattr(find_julia_mod, "run", fake_run)
+    return add_calls
+
+
+def test_find_julia_prefers_exact_juliaup_channel(monkeypatch, tmp_path):
+    add_calls = _setup_fake_juliaup(
+        monkeypatch,
+        tmp_path,
+        list_channels=["1", "1.13", "1.13.2", "release"],
+        install_on_channels={"1.13.2"},
+    )
+    exe, ver = find_julia_mod.find_julia(
+        compat=Compat.parse("^1.10.3"), install=True, upgrade=True
+    )
+    assert add_calls == ["1.13.2"]
+    assert ver == Version(1, 13, 2)
+    assert "julia-1.13.2" in exe
+
+
+def test_find_julia_continues_when_juliaup_channel_is_noop(monkeypatch, tmp_path):
+    add_calls = _setup_fake_juliaup(
+        monkeypatch,
+        tmp_path,
+        list_channels=["1", "1.13"],
+        install_on_channels={"1.13"},
+    )
+    exe, ver = find_julia_mod.find_julia(
+        compat=Compat.parse("^1.10.3"), install=True, upgrade=True
+    )
+    assert add_calls == ["1", "1.13"]
+    assert ver == Version(1, 13, 2)
+    assert "julia-1.13.2" in exe
+
+
+def test_find_julia_raises_when_juliaup_does_not_install(monkeypatch, tmp_path):
+    _setup_fake_juliaup(
+        monkeypatch,
+        tmp_path,
+        list_channels=["1", "1.13.2"],
+        install_on_channels=set(),
+    )
+    with pytest.raises(Exception, match="cannot find it"):
+        find_julia_mod.find_julia(
+            compat=Compat.parse("^1.10.3"), install=True, upgrade=True
+        )
